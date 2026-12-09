@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live JSON Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root { color-scheme: light; font-family: Inter, Arial, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 22px; background: #f3f6fb; color: #172033; }
+    main { max-width: 1180px; margin: auto; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+    h1 { font-size: 25px; margin: 0; }
+    h2 { font-size: 19px; margin: 26px 0 13px; }
+    .pill { border-radius: 999px; padding: 8px 12px; background: #dcfce7; color: #166534; font-size: 13px; }
+    .pill.error { background: #fee2e2; color: #991b1b; }
+    .summary, .chart-card, .table-card { background: white; border-radius: 14px; padding: 18px; box-shadow: 0 3px 14px #1720330b; }
+    .summary { display: flex; gap: 30px; flex-wrap: wrap; }
+    .muted { color: #64748b; font-size: 13px; }
+    .value { display: block; font-size: 20px; font-weight: 700; margin-top: 5px; }
+    .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; }
+    .chart-card h3 { margin: 0 0 14px; font-size: 16px; }
+    .chart-wrap { height: 245px; position: relative; }
+    .table-card { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; min-width: 560px; font-size: 13px; }
+    th, td { padding: 11px 12px; border-bottom: 1px solid #e8edf4; text-align: left; white-space: nowrap; }
+    th { background: #f8fafc; }
+    .empty { color: #64748b; padding: 24px; text-align: center; }
+    footer { color: #94a3b8; font-size: 12px; text-align: center; margin: 24px 0 8px; }
+    @media (max-width: 600px) { body { padding: 13px; } h1 { font-size: 21px; } .summary { gap: 18px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Live JSON Dashboard</h1>
+    <span id="status" class="pill">Connecting…</span>
+  </header>
+
+  <section class="summary">
+    <div><span class="muted">Readings loaded</span><strong id="total" class="value">0</strong></div>
+    <div><span class="muted">Last dashboard refresh</span><strong id="updated" class="value">—</strong></div>
+    <div><span class="muted">Refresh interval</span><strong class="value">2 seconds</strong></div>
+  </section>
+
+  <h2>Numeric fields</h2>
+  <section id="charts" class="charts">
+    <div class="chart-card muted">Waiting for readings…</div>
+  </section>
+
+  <h2>Latest 20 readings</h2>
+  <section class="table-card">
+    <table>
+      <thead id="table-head"></thead>
+      <tbody id="table-body"><tr><td class="empty">Waiting for readings…</td></tr></tbody>
+    </table>
+  </section>
+  <footer>Flask · Vercel · MongoDB Atlas · Chart.js</footer>
+</main>
+
+<script>
+const REFRESH_MS = 2000;
+const CHART_POINTS = 100;
+const chartInstances = {};
+const statusEl = document.getElementById("status");
+
+function setStatus(message, failed = false) {
+  statusEl.textContent = message;
+  statusEl.className = failed ? "pill error" : "pill";
+}
+
+function safeText(value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function escapeHtml(value) {
+  return safeText(value).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[c]);
+}
+
+function numericFields(rows) {
+  const keys = new Set();
+  rows.forEach(row => Object.entries(row).forEach(([key, value]) => {
+    if (typeof value === "number" && Number.isFinite(value)) keys.add(key);
+  }));
+  return [...keys];
+}
+
+function createChart(field) {
+  const card = document.createElement("article");
+  card.className = "chart-card";
+  card.id = "chart-card-" + field;
+
+  const heading = document.createElement("h3");
+  heading.textContent = field;
+
+  const wrap = document.createElement("div");
+  wrap.className = "chart-wrap";
+
+  const canvas = document.createElement("canvas");
+  wrap.appendChild(canvas);
+  card.append(heading, wrap);
+  document.getElementById("charts").appendChild(card);
+
+  chartInstances[field] = new Chart(canvas, {
+    type: "line",
+    data: { labels: [], datasets: [{
+      label: field, data: [], borderColor: "#2563eb",
+      backgroundColor: "rgba(37,99,235,.10)", fill: true,
+      tension: .28, pointRadius: 1.5, spanGaps: true
+    }] },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      plugins: { legend: { display: false } },
+      scales: { x: { ticks: { maxTicksLimit: 7 } } }
+    }
+  });
+}
+
+function updateCharts(rows) {
+  const fields = numericFields(rows);
+  const container = document.getElementById("charts");
+
+  Object.keys(chartInstances).forEach(field => {
+    if (!fields.includes(field)) {
+      chartInstances[field].destroy();
+      delete chartInstances[field];
+      document.getElementById("chart-card-" + field)?.remove();
+    }
+  });
+
+  if (!fields.length) {
+    Object.values(chartInstances).forEach(chart => chart.destroy());
+    Object.keys(chartInstances).forEach(key => delete chartInstances[key]);
+    container.innerHTML = '<div class="chart-card muted">No numeric fields in the latest readings.</div>';
+    return;
+  }
+
+  if (!Object.keys(chartInstances).length) container.innerHTML = "";
+  fields.forEach(field => { if (!chartInstances[field]) createChart(field); });
+
+  const chronological = rows.slice(0, CHART_POINTS).reverse();
+  fields.forEach(field => {
+    const chart = chartInstances[field];
+    chart.data.labels = chronological.map(row =>
+      row.received_at ? new Date(row.received_at).toLocaleTimeString() : ""
+    );
+    chart.data.datasets[0].data = chronological.map(row =>
+      typeof row[field] === "number" ? row[field] : null
+    );
+    chart.update("none");
+  });
+}
+
+function updateTable(rows) {
+  const latest = rows.slice(0, 20);
+  const keys = new Set(["received_at"]);
+  latest.forEach(row => Object.keys(row).forEach(key => {
+    if (key !== "_id") keys.add(key);
+  }));
+  const columns = [...keys];
+  document.getElementById("table-head").innerHTML =
+    "<tr>" + columns.map(key => `<th>${escapeHtml(key)}</th>`).join("") + "</tr>";
+
+  document.getElementById("table-body").innerHTML = latest.length
+    ? latest.map(row => "<tr>" + columns.map(key => {
+        let value = row[key];
+        if (key === "received_at" && value) value = new Date(value).toLocaleString();
+        return `<td>${escapeHtml(value)}</td>`;
+      }).join("") + "</tr>").join("")
+    : `<tr><td class="empty" colspan="${columns.length}">No readings received yet.</td></tr>`;
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/api/latest?limit=100", { cache: "no-store" });
+    if (!response.ok) throw new Error(`API returned HTTP ${response.status}`);
+    const result = await response.json();
+    if (!Array.isArray(result.readings)) throw new Error("Unexpected API response");
+
+    document.getElementById("total").textContent = result.count ?? result.readings.length;
+    document.getElementById("updated").textContent = new Date().toLocaleTimeString();
+    updateCharts(result.readings);
+    updateTable(result.readings);
+    setStatus("● Live");
+  } catch (error) {
+    console.error(error);
+    setStatus("● Connection error", true);
+  }
+}
+
+refresh();
+setInterval(refresh, REFRESH_MS);
+</script>
+</body>
+</html>
