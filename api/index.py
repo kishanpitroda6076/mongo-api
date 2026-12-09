@@ -8,6 +8,24 @@ from pymongo.errors import PyMongoError
 
 app = Flask(__name__)
 
+
+class PathFix:
+    """Vercel can pass a rewritten path. Map /health, /data, /latest (with or without /api and index.py) to /api/..."""
+
+    def __init__(self, wsgi):
+        self.wsgi = wsgi
+
+    def __call__(self, environ, start_response):
+        path = environ.get("PATH_INFO", "").rstrip("/")
+        for name in ("health", "data", "latest"):
+            if path.endswith("/" + name):
+                environ["PATH_INFO"] = "/api/" + name
+                break
+        return self.wsgi(environ, start_response)
+
+
+app.wsgi_app = PathFix(app.wsgi_app)
+
 # Vercel may reuse this module between invocations, so keep the client global.
 _mongo_client = None
 _readings = None
